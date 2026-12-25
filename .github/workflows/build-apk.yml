@@ -1,0 +1,189 @@
+name: Gabung & Bina APK (Darjah 1)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. Ambil fail dari GitHub
+        uses: actions/checkout@v4
+
+      - name: 2. Pasang Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 3. Pasang Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 4. Sediakan lesen & Android SDK 36
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null || true
+
+      - name: 5. Jana ikon, manifest, sw.js & gabung bersama index.html
+        run: |
+          cat << 'EOF' > /tmp/prep.mjs
+          import fs from 'node:fs';
+          import zlib from 'node:zlib';
+
+          if (!fs.existsSync('index.html')) {
+            console.error('RALAT: Fail index.html tidak dijumpai di root repositori!');
+            process.exit(1);
+          }
+
+          fs.mkdirSync('www', { recursive: true });
+
+          // --- Jana ikon PNG 512x512 (latar gradien ungu-biru + bintang emas) ---
+          const SIZE = 512;
+          const crcTable = new Uint32Array(256);
+          for (let n = 0; n < 256; n++) {
+            let c = n;
+            for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+            crcTable[n] = c >>> 0;
+          }
+          const crc32 = buf => {
+            let c = 0xffffffff;
+            for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+            return (c ^ 0xffffffff) >>> 0;
+          };
+          const chunk = (type, data) => {
+            const t = Buffer.from(type, 'ascii');
+            const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+            const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+            return Buffer.concat([len, t, data, crc]);
+          };
+
+          const starPts = [];
+          for (let i = 0; i < 10; i++) {
+            const ang = (-90 + i * 36) * Math.PI / 180;
+            const rad = i % 2 === 0 ? 148 : 66;
+            starPts.push([256 + Math.cos(ang) * rad, 256 + Math.sin(ang) * rad]);
+          }
+          const inStar = (x, y) => {
+            let inside = false;
+            for (let i = 0, j = starPts.length - 1; i < starPts.length; j = i++) {
+              const [xi, yi] = starPts[i], [xj, yj] = starPts[j];
+              if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi)) inside = !inside;
+            }
+            return inside;
+          };
+          const inRoundedRect = (x, y, s, r) => {
+            const dx = Math.max(r - x, 0, x - (s - 1 - r));
+            const dy = Math.max(r - y, 0, y - (s - 1 - r));
+            return (dx * dx + dy * dy) <= r * r;
+          };
+
+          const raw = Buffer.alloc(SIZE * (1 + SIZE * 4));
+          for (let y = 0; y < SIZE; y++) {
+            const row = y * (1 + SIZE * 4);
+            raw[row] = 0;
+            for (let x = 0; x < SIZE; x++) {
+              const p = row + 1 + x * 4;
+              if (!inRoundedRect(x, y, SIZE, 108)) {
+                raw[p] = raw[p+1] = raw[p+2] = raw[p+3] = 0;
+                continue;
+              }
+              if (inStar(x, y)) {
+                raw[p] = 253; raw[p+1] = 224; raw[p+2] = 71; raw[p+3] = 255;
+              } else {
+                const t = (x + y) / (SIZE * 2);
+                raw[p] = Math.round(79 + (6 - 79) * t);
+                raw[p+1] = Math.round(70 + (182 - 70) * t);
+                raw[p+2] = Math.round(229 + (212 - 229) * t);
+                raw[p+3] = 255;
+              }
+            }
+          }
+          const ihdr = Buffer.alloc(13);
+          ihdr.writeUInt32BE(SIZE, 0); ihdr.writeUInt32BE(SIZE, 4);
+          ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+          const png = Buffer.concat([
+            Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+            chunk('IHDR', ihdr),
+            chunk('IDAT', zlib.deflateSync(raw)),
+            chunk('IEND', Buffer.alloc(0))
+          ]);
+          fs.writeFileSync('www/icon-512.png', png);
+
+          // --- Jana manifest.json ---
+          const manifest = {
+            name: 'English Fun Darjah 1',
+            short_name: 'BI Darjah 1',
+            description: 'Kuiz bergambar & Flashcard 3D Bahasa Inggeris Darjah 1 dwi bahasa.',
+            start_url: './index.html',
+            display: 'standalone',
+            background_color: '#f4f7ff',
+            theme_color: '#4f46e5',
+            orientation: 'portrait',
+            icons: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' }]
+          };
+          fs.writeFileSync('www/manifest.json', JSON.stringify(manifest, null, 2));
+
+          // --- Jana sw.js (Service Worker untuk sokongan offline) ---
+          const sw = `const CACHE = 'bi-darjah1-v1';
+          const ASSETS = ['./', './index.html', './manifest.json', './icon-512.png'];
+          self.addEventListener('install', e => {
+            e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)));
+            self.skipWaiting();
+          });
+          self.addEventListener('fetch', e => {
+            e.respondWith(caches.match(e.request).then(res => res || fetch(e.request)));
+          });`;
+          fs.writeFileSync('www/sw.js', sw);
+
+          // --- Suntik pautan PWA ke dalam salinan www/index.html ---
+          let html = fs.readFileSync('index.html', 'utf8');
+          if (!html.includes('manifest.json')) {
+            const pwaHead = `\n<link rel="manifest" href="manifest.json">\n<link rel="icon" type="image/png" href="icon-512.png">\n<meta name="theme-color" content="#4f46e5">\n`;
+            html = html.replace('</head>', pwaHead + '</head>');
+          }
+          if (!html.includes('serviceWorker')) {
+            const swScript = `\n<script>if('serviceWorker' in navigator && location.protocol.startsWith('http')){navigator.serviceWorker.register('./sw.js').catch(()=>{});}</script>\n`;
+            html = html.replace('</body>', swScript + '</body>');
+          }
+          fs.writeFileSync('www/index.html', html);
+
+          // --- Jana capacitor.config.json ---
+          const capConfig = {
+            appId: 'my.edu.englishdarjah1',
+            appName: 'English Fun Darjah 1',
+            webDir: 'www',
+            android: { allowMixedContent: true }
+          };
+          fs.writeFileSync('capacitor.config.json', JSON.stringify(capConfig, null, 2));
+          console.log('Semua fail PWA & konfigurasi Capacitor berjaya dijana.');
+          EOF
+          node /tmp/prep.mjs
+
+      - name: 6. Pasang Capacitor 8 & jana projek Android
+        run: |
+          npm init -y
+          npm install @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8
+          npx cap add android
+          npx cap sync android
+
+      - name: 7. Bina fail APK (Debug)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: 8. Muat naik APK siap dipasang
+        uses: actions/upload-artifact@v4
+        with:
+          name: english-darjah1-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: 9. Muat naik pakej PWA (pilihan untuk PWABuilder / Pages)
+        uses: actions/upload-artifact@v4
+        with:
+          name: english-darjah1-pwa
+          path: www/
